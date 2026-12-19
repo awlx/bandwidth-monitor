@@ -3,10 +3,12 @@ package unifi
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
+	"strconv"
 	"sync"
 	"time"
 
@@ -32,6 +34,13 @@ type Client struct {
 	csrfToken string // X-CSRF-Token for UniFi OS
 	loggedIn  bool   // true if we have an active session
 
+	// login backoff: after a failed login the next attempt waits at least
+	// the poll interval, doubling up to maxLoginBackoff, or as long as the
+	// controller asks via Retry-After.
+	loginFails int
+	nextLogin  time.Time
+	now        func() time.Time
+
 	// rate tracking
 	lastPoll time.Time
 	prevAP   map[string]wifi.ByteSnap // keyed by MAC
@@ -50,6 +59,7 @@ func New(baseURL, user, pass, site string, pollInterval time.Duration) *Client {
 		site:       site,
 		interval:   pollInterval,
 		httpClient: httputil.NewInsecureClient(15 * time.Second),
+		now:        time.Now,
 	}
 	c.Runner.Init()
 	return c
@@ -72,8 +82,10 @@ func (c *Client) Available() bool {
 func (c *Client) poll() {
 	// Only login if we don't have a session yet
 	if !c.loggedIn {
-		if err := c.login(); err != nil {
-			log.Printf("unifi: login failed: %v", err)
+		if err := c.tryLogin(); err != nil {
+			if err != errLoginBackoff {
+				log.Printf("unifi: login failed: %v", err)
+			}
 			return
 		}
 	}
@@ -82,8 +94,10 @@ func (c *Client) poll() {
 		// If auth error, re-login once and retry
 		log.Printf("unifi: fetch devices: %v (re-authenticating)", err)
 		c.loggedIn = false
-		if err := c.login(); err != nil {
-			log.Printf("unifi: re-login failed: %v", err)
+		if err := c.tryLogin(); err != nil {
+			if err != errLoginBackoff {
+				log.Printf("unifi: re-login failed: %v", err)
+			}
 			return
 		}
 		devices, err = c.fetchDevices()
@@ -118,6 +132,83 @@ func (c *Client) poll() {
 	c.mu.Unlock()
 }
 
+const maxLoginBackoff = 15 * time.Minute
+
+var errLoginBackoff = errors.New("login backoff active")
+
+// loginError carries the HTTP status and Retry-After of a rejected login.
+type loginError struct {
+	status     int
+	retryAfter time.Duration
+}
+
+func (e *loginError) Error() string { return fmt.Sprintf("login returned status %d", e.status) }
+
+// tryLogin wraps login with a backoff so that a controller that rejects the
+// credentials or rate-limits logins is not hit on every poll.
+func (c *Client) tryLogin() error {
+	if c.now().Before(c.nextLogin) {
+		return errLoginBackoff
+	}
+	err := c.login()
+	if err == nil {
+		c.loginFails = 0
+		c.nextLogin = time.Time{}
+		return nil
+	}
+	c.loginFails++
+	delay := c.interval
+	for i := 1; i < c.loginFails && delay < maxLoginBackoff; i++ {
+		delay *= 2
+	}
+	var le *loginError
+	if errors.As(err, &le) {
+		if le.status == http.StatusTooManyRequests && delay < time.Minute {
+			delay = time.Minute
+		}
+		if le.retryAfter > delay {
+			delay = le.retryAfter
+		}
+	}
+	if delay > maxLoginBackoff {
+		delay = maxLoginBackoff
+	}
+	c.nextLogin = c.now().Add(delay)
+	return fmt.Errorf("%w (next attempt in %s)", err, delay)
+}
+
+// parseRetryAfter reads a Retry-After header given in seconds or as an HTTP date.
+func parseRetryAfter(v string, now time.Time) time.Duration {
+	if v == "" {
+		return 0
+	}
+	if n, err := strconv.Atoi(v); err == nil && n > 0 {
+		return time.Duration(n) * time.Second
+	}
+	if t, err := http.ParseTime(v); err == nil && t.After(now) {
+		return t.Sub(now)
+	}
+	return 0
+}
+
+// postLogin sends the credentials to one login URL and returns the response
+// headers on success, or a *loginError for a non-200 answer.
+func (c *Client) postLogin(url string, payload []byte) (http.Header, error) {
+	resp, err := c.httpClient.Post(url, "application/json", bytes.NewReader(payload))
+	if err != nil {
+		return nil, fmt.Errorf("POST %s: %w", url, err)
+	}
+	defer resp.Body.Close()
+	io.Copy(io.Discard, resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		return nil, &loginError{
+			status:     resp.StatusCode,
+			retryAfter: parseRetryAfter(resp.Header.Get("Retry-After"), c.now()),
+		}
+	}
+	return resp.Header, nil
+}
+
 func (c *Client) login() error {
 	payload, _ := json.Marshal(map[string]string{
 		"username": c.user,
@@ -126,31 +217,26 @@ func (c *Client) login() error {
 
 	// Auto-detect API variant on first login
 	if !c.detected {
-		// Try UniFi OS first (UDM/UDR/CloudKey Gen2+)
-		url := c.baseURL + "/api/auth/login"
-		resp, err := c.httpClient.Post(url, "application/json", bytes.NewReader(payload))
+		// Try UniFi OS first (UDM/UDR/CloudKey Gen2+, UniFi OS Server)
+		hdr, err := c.postLogin(c.baseURL+"/api/auth/login", payload)
 		if err == nil {
-			io.Copy(io.Discard, resp.Body)
-			resp.Body.Close()
-			if resp.StatusCode == http.StatusOK {
-				c.unifiOS = true
-				c.detected = true
-				c.loggedIn = true
-				c.csrfToken = resp.Header.Get("X-CSRF-Token")
-				log.Printf("unifi: detected UniFi OS controller")
-				return nil
-			}
+			c.unifiOS = true
+			c.detected = true
+			c.loggedIn = true
+			c.csrfToken = hdr.Get("X-CSRF-Token")
+			log.Printf("unifi: detected UniFi OS controller")
+			return nil
+		}
+		// A rate limit or an authentication refusal on the UniFi OS path
+		// means the endpoint exists; trying the legacy path as well would
+		// only add a second failed login.
+		var le *loginError
+		if errors.As(err, &le) && (le.status == http.StatusTooManyRequests || le.status == http.StatusForbidden) {
+			return err
 		}
 		// Fall back to legacy controller
-		url = c.baseURL + "/api/login"
-		resp, err = c.httpClient.Post(url, "application/json", bytes.NewReader(payload))
-		if err != nil {
-			return fmt.Errorf("POST %s: %w", url, err)
-		}
-		defer resp.Body.Close()
-		io.Copy(io.Discard, resp.Body)
-		if resp.StatusCode != http.StatusOK {
-			return fmt.Errorf("login returned status %d", resp.StatusCode)
+		if _, err := c.postLogin(c.baseURL+"/api/login", payload); err != nil {
+			return err
 		}
 		c.unifiOS = false
 		c.detected = true
@@ -160,18 +246,12 @@ func (c *Client) login() error {
 	}
 
 	// Subsequent logins use the detected variant
-	url := c.loginURL()
-	resp, err := c.httpClient.Post(url, "application/json", bytes.NewReader(payload))
+	hdr, err := c.postLogin(c.loginURL(), payload)
 	if err != nil {
-		return fmt.Errorf("POST %s: %w", url, err)
-	}
-	defer resp.Body.Close()
-	io.Copy(io.Discard, resp.Body)
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("login returned status %d", resp.StatusCode)
+		return err
 	}
 	if c.unifiOS {
-		c.csrfToken = resp.Header.Get("X-CSRF-Token")
+		c.csrfToken = hdr.Get("X-CSRF-Token")
 	}
 	c.loggedIn = true
 	return nil
