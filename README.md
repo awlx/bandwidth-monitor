@@ -40,7 +40,7 @@ More views are available in the [`docs/` screenshot gallery](docs/).
 ## Quick start
 
 Bandwidth Monitor runs on Linux and needs packet-capture and netlink
-permissions for all features. Building requires Go 1.25 or newer.
+permissions for all features. Building requires Go 1.27 or newer.
 
 ```bash
 git clone https://github.com/awlx/bandwidth-monitor.git
