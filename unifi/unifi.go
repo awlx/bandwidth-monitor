@@ -132,7 +132,10 @@ func (c *Client) poll() {
 	c.mu.Unlock()
 }
 
-const maxLoginBackoff = 15 * time.Minute
+const (
+	maxLoginBackoff    = 15 * time.Minute // cap for the exponential backoff only
+	maxRetryAfterDelay = 24 * time.Hour   // sanity bound for a controller's Retry-After
+)
 
 var errLoginBackoff = errors.New("login backoff active")
 
@@ -161,6 +164,9 @@ func (c *Client) tryLogin() error {
 	for i := 1; i < c.loginFails && delay < maxLoginBackoff; i++ {
 		delay *= 2
 	}
+	if delay > maxLoginBackoff {
+		delay = maxLoginBackoff
+	}
 	var le *loginError
 	if errors.As(err, &le) {
 		if le.status == http.StatusTooManyRequests && delay < time.Minute {
@@ -170,23 +176,27 @@ func (c *Client) tryLogin() error {
 			delay = le.retryAfter
 		}
 	}
-	if delay > maxLoginBackoff {
-		delay = maxLoginBackoff
-	}
 	c.nextLogin = c.now().Add(delay)
 	return fmt.Errorf("%w (next attempt in %s)", err, delay)
 }
 
 // parseRetryAfter reads a Retry-After header given in seconds or as an HTTP date.
+// Values above maxRetryAfterDelay are clamped (also avoids Duration overflow).
 func parseRetryAfter(v string, now time.Time) time.Duration {
 	if v == "" {
 		return 0
 	}
-	if n, err := strconv.Atoi(v); err == nil && n > 0 {
+	if n, err := strconv.ParseInt(v, 10, 64); err == nil {
+		if n <= 0 {
+			return 0
+		}
+		if n > int64(maxRetryAfterDelay/time.Second) {
+			return maxRetryAfterDelay
+		}
 		return time.Duration(n) * time.Second
 	}
 	if t, err := http.ParseTime(v); err == nil && t.After(now) {
-		return t.Sub(now)
+		return min(t.Sub(now), maxRetryAfterDelay)
 	}
 	return 0
 }
