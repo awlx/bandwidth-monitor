@@ -147,13 +147,28 @@ func TestRetryAfterIsHonoured(t *testing.T) {
 	}
 }
 
+func TestLongRetryAfterIsNotShortened(t *testing.T) {
+	f := newFake(http.StatusTooManyRequests, http.StatusUnauthorized)
+	defer f.srv.Close()
+	f.retry = "3600"
+	c, now := newTestClient(f)
+	c.tryLogin()
+	if got := c.nextLogin.Sub(*now); got != time.Hour {
+		t.Fatalf("backoff %s, want 1h0m0s", got)
+	}
+}
+
 func TestParseRetryAfter(t *testing.T) {
 	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
 	cases := map[string]time.Duration{
-		"":     0,
-		"30":   30 * time.Second,
-		"-5":   0,
-		"junk": 0,
+		"":                    0,
+		"30":                  30 * time.Second,
+		"-5":                  0,
+		"junk":                0,
+		"3600":                time.Hour,
+		"99999999999999999":   maxRetryAfterDelay,
+		"9223372036854775807": maxRetryAfterDelay,
+		now.Add(100 * time.Hour).Format(http.TimeFormat):  maxRetryAfterDelay,
 		now.Add(90 * time.Second).Format(http.TimeFormat): 90 * time.Second,
 		now.Add(-time.Minute).Format(http.TimeFormat):     0,
 	}
