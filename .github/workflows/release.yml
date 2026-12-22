@@ -16,7 +16,7 @@ permissions:
   id-token: write
 
 env:
-  GO_VERSION: '1.25.7'
+  GO_VERSION: '1.27.5'
 
 jobs:
   # ─── Linux deb/rpm (amd64 + arm64) ────────────────────────────────

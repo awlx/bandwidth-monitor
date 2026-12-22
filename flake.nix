@@ -22,12 +22,25 @@
       let
         pkgs = nixpkgs.legacyPackages.${system};
 
-        bandwidth-monitor = pkgs.buildGoModule {
+        # go.mod needs Go 1.27.5; nixpkgs may lag behind. Drop the override
+        # once pkgs.go_1_27 is at least 1.27.5.
+        go127 = if pkgs.lib.versionAtLeast pkgs.go_1_27.version "1.27.5"
+          then pkgs.go_1_27
+          else pkgs.go_1_27.overrideAttrs (old: rec {
+            version = "1.27.5";
+            src = pkgs.fetchurl {
+              url = "https://go.dev/dl/go${version}.src.tar.gz";
+              hash = "sha256-cri6xmlmaxpycG8HA7q/iTbzFhg6/UzcR5rbKlmzR3k=";
+            };
+          });
+        buildGo = pkgs.buildGo127Module.override { go = go127; };
+
+        bandwidth-monitor = buildGo {
           pname = "bandwidth-monitor";
           version = "0.0.43";
           src = ./.;
 
-          vendorHash = "sha256-AGjp3mJtlYnCe5Fu5hlX61s0hjtwoRE3kIEecrRZsP4=";
+          vendorHash = "sha256-buNyeSdT9Uvr6g8lUYJmbabXHeWLhP/orij8hQrU7Kg=";
 
           buildInputs = [ pkgs.libpcap ];
           nativeBuildInputs = [ pkgs.pkg-config ];
@@ -57,11 +70,11 @@
           };
         };
 
-        bandwidth-top = pkgs.buildGoModule {
+        bandwidth-top = buildGo {
           pname = "bandwidth-top";
           version = bandwidth-monitor.version;
           src = ./.;
-          vendorHash = "sha256-AGjp3mJtlYnCe5Fu5hlX61s0hjtwoRE3kIEecrRZsP4=";
+          vendorHash = "sha256-buNyeSdT9Uvr6g8lUYJmbabXHeWLhP/orij8hQrU7Kg=";
           subPackages = [ "cmd/bandwidth-top" ];
           ldflags = [
             "-s" "-w"
@@ -91,7 +104,7 @@
         };
 
         devShells.default = pkgs.mkShell {
-          buildInputs = with pkgs; [ go gopls libpcap pkg-config ];
+          buildInputs = [ go127 ] ++ (with pkgs; [ gopls libpcap pkg-config ]);
         };
       }
     ) // {
