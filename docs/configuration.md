@@ -98,7 +98,7 @@ UNIFI_PASS=change-me
 UNIFI_SITE=default
 ```
 
-Legacy controllers and UniFi OS devices are detected automatically.
+Legacy controllers and UniFi OS devices are detected automatically. After a failed login the next attempt waits 15 s, then doubles up to 15 min (or the controller's `Retry-After`).
 
 ### Omada
 
