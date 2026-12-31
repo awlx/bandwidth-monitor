@@ -402,7 +402,7 @@ incorrectly built assets.
 
 ## Build from source
 
-Go 1.25 or newer is required.
+Go 1.27 or newer is required.
 
 ```bash
 git clone https://github.com/awlx/bandwidth-monitor.git
