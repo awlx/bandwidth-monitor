@@ -17,7 +17,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  GO_VERSION: '1.25.7'
+  GO_VERSION: '1.27.5'
   TEST_CASK_VERSION: '0.0.0'
 
 jobs:
